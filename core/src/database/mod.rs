@@ -25,8 +25,6 @@ mod operator;
 mod state_machine;
 #[cfg(all(test, feature = "automation"))]
 mod test;
-#[cfg(feature = "automation")]
-mod tx_sender;
 mod verifier;
 mod wrapper;
 

@@ -13,6 +13,7 @@
 use crate::cli;
 use crate::config::env::{read_string_from_env, read_string_from_env_then_parse};
 use crate::config::protocol::BLOCKS_PER_HOUR;
+use crate::constants::NON_EPHEMERAL_ANCHOR_AMOUNT;
 use crate::deposit::SecurityCouncil;
 use crate::extended_bitcoin_rpc::ExtendedBitcoinRpc;
 use crate::header_chain_prover::HeaderChainProver;
@@ -332,10 +333,47 @@ impl BridgeConfig {
         Ok(())
     }
 
+    #[cfg(feature = "automation")]
     pub fn mempool_config(&self) -> clementine_tx_sender::MempoolConfig {
         clementine_tx_sender::MempoolConfig {
             host: self.mempool_api_host.clone(),
             endpoint: self.mempool_api_endpoint.clone(),
+        }
+    }
+
+    /// Build a tx-sender standalone config from this bridge config.
+    ///
+    /// This keeps tx-sender wiring centralized in the config module, so core can
+    /// run tx-sender using a single derived config object.
+    #[cfg(feature = "automation")]
+    pub fn tx_sender_config(&self) -> clementine_tx_sender::config::TxSenderConfig {
+        use clementine_tx_sender::config::{
+            TxSenderBitcoinRpcConfig, TxSenderConfig, TxSenderPostgresConfig,
+        };
+
+        TxSenderConfig {
+            network: self.protocol_paramset.network,
+            secret_key: self.secret_key,
+            private_da_key: None,
+            postgres: TxSenderPostgresConfig {
+                host: self.db_host.clone(),
+                port: u16::try_from(self.db_port).unwrap_or(5432),
+                user: self.db_user.clone(),
+                password: self.db_password.clone(),
+                dbname: self.db_name.clone(),
+            },
+            bitcoin_rpc: TxSenderBitcoinRpcConfig {
+                url: self.bitcoin_rpc_url.clone(),
+                user: self.bitcoin_rpc_user.clone(),
+                password: self.bitcoin_rpc_password.clone(),
+            },
+            mempool: self.mempool_config(),
+            limits: self.tx_sender_limits.clone(),
+            finality_depth: self.protocol_paramset.finality_depth,
+            // poll_delay_ms not used in clementine, poll delay for txsender is defined in core/src/task/tx_sender.rs
+            poll_delay_ms: 60_000,
+            include_unsafe: false,
+            jsonrpc: None,
         }
     }
 }
@@ -397,7 +435,7 @@ impl Default for BridgeConfig {
             )
             .expect("known valid input"),
 
-            operator_withdrawal_fee_sats: Some(Amount::from_sat(100000)),
+            operator_withdrawal_fee_sats: Some(NON_EPHEMERAL_ANCHOR_AMOUNT),
 
             bitcoin_rpc_url: "http://127.0.0.1:18443/wallet/admin".to_string(),
             bitcoin_rpc_user: "admin".to_string().into(),
