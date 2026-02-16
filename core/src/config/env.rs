@@ -10,6 +10,8 @@ use crate::{
 };
 use bitcoin::{address::NetworkUnchecked, secp256k1::SecretKey, Amount};
 use clementine_errors::BridgeError;
+use clementine_tx_sender::maraslipstream;
+use clementine_tx_sender::MaraSlipstreamConfig;
 use eyre::Context;
 use std::{path::PathBuf, str::FromStr, time::Duration};
 
@@ -26,6 +28,57 @@ where
     read_string_from_env(env_var)?
         .parse::<T>()
         .map_err(|e| BridgeError::EnvVarMalformed(env_var, format!("{e:?}")))
+}
+
+fn trim_env_in_place(s: &mut String) {
+    // Trim end first (common case: trailing newline/space in env files).
+    let end_len = s.trim_end().len();
+    s.truncate(end_len);
+
+    // Trim start without allocating a new String.
+    let start_idx = s.find(|c: char| !c.is_whitespace()).unwrap_or(s.len());
+    s.drain(..start_idx);
+}
+
+fn read_optional_trimmed_env(env_var: &'static str) -> Option<String> {
+    let mut s = std::env::var(env_var).ok()?;
+    trim_env_in_place(&mut s);
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+// MARA Slipstream config is optional and enabled when `MARASLIPSTREAM_HOST` is set.
+//
+// We provide sensible defaults for endpoints (as documented in the public Slipstream
+// swagger/UI) so environments that only define the host won't cause errors.
+// Slipstream is only available for Bitcoin mainnet/testnet4 (not regtest/signet).
+//
+// The client code is optional and, if used, is read from an env var.
+fn read_maraslipstream_config_from_env() -> Option<MaraSlipstreamConfig> {
+    let host = read_optional_trimmed_env("MARASLIPSTREAM_HOST")?;
+
+    let fee_rate_endpoint = read_optional_trimmed_env("MARASLIPSTREAM_FEE_RATE_ENDPOINT")
+        .unwrap_or_else(|| maraslipstream::DEFAULT_FEE_RATE_ENDPOINT.to_string());
+
+    let submit_package_endpoint =
+        read_optional_trimmed_env("MARASLIPSTREAM_SUBMIT_PACKAGE_ENDPOINT")
+            .unwrap_or_else(|| maraslipstream::DEFAULT_SUBMIT_PACKAGE_ENDPOINT.to_string());
+
+    let submit_tx_endpoint = read_optional_trimmed_env("MARASLIPSTREAM_SUBMIT_TX_ENDPOINT")
+        .unwrap_or_else(|| maraslipstream::DEFAULT_SUBMIT_TX_ENDPOINT.to_string());
+
+    let client_code = read_optional_trimmed_env("MARASLIPSTREAM_CLIENT_CODE").map(Into::into);
+
+    Some(MaraSlipstreamConfig {
+        host,
+        fee_rate_endpoint,
+        submit_package_endpoint,
+        submit_tx_endpoint,
+        client_code,
+    })
 }
 
 impl GrpcLimitsExt for GrpcLimits {
@@ -184,6 +237,8 @@ impl BridgeConfig {
             .and_then(|timeout| timeout.parse::<u64>().ok())
             .map(Duration::from_secs);
 
+        let maraslipstream_config = read_maraslipstream_config_from_env();
+
         let config = BridgeConfig {
             // Protocol paramset's source is independently defined
             protocol_paramset: Default::default(),
@@ -198,6 +253,7 @@ impl BridgeConfig {
             bitcoin_rpc_password: read_string_from_env("BITCOIN_RPC_PASSWORD")?.into(),
             mempool_api_host: read_string_from_env("MEMPOOL_API_HOST").ok(),
             mempool_api_endpoint: read_string_from_env("MEMPOOL_API_ENDPOINT").ok(),
+            maraslipstream_config,
             db_host: read_string_from_env("DB_HOST")?,
             db_port: read_string_from_env_then_parse::<usize>("DB_PORT")?,
             db_user: read_string_from_env("DB_USER")?.into(),

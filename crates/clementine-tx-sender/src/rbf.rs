@@ -436,6 +436,8 @@ where
         fee_rate: FeeRate,
         rbf_signing_info: Option<RbfSigningInfo>,
     ) -> Result<()> {
+        let (fee_rate, _slipstream_cfg) = self.slipstream_fee_rate_and_cfg(&tx, fee_rate).await;
+
         tracing::debug!(?tx_metadata, "Sending RBF tx",);
 
         tracing::debug!(?try_to_send_id, "Attempting to send.");
@@ -635,41 +637,58 @@ where
             };
             let bumped_txid = final_tx.compute_txid();
 
-            // Broadcast the finalized transaction
-            let sent_txid = match self.rpc.send_raw_transaction(&final_tx).await {
-                Ok(sent_txid) if sent_txid == bumped_txid => sent_txid,
-                Ok(other_txid) => {
-                    log_error_for_tx!(
-                        self.db,
-                        try_to_send_id,
-                        format!(
-                            "send_raw_transaction returned unexpected txid {} (expected {})",
-                            other_txid, bumped_txid
-                        )
-                    );
-                    let _ = self
-                        .db
-                        .update_tx_debug_sending_state(
+            let sent_txid = if self
+                .maybe_submit_tx_via_slipstream(
+                    &final_tx,
+                    bumped_txid,
+                    try_to_send_id,
+                    "rbf_slipstream",
+                )
+                .await?
+                .is_some()
+            {
+                bumped_txid
+            } else {
+                // Broadcast the finalized transaction
+                match self.rpc.send_raw_transaction(&final_tx).await {
+                    Ok(sent_txid) if sent_txid == bumped_txid => sent_txid,
+                    Ok(other_txid) => {
+                        log_error_for_tx!(
+                            self.db,
                             try_to_send_id,
-                            "rbf_send_txid_mismatch",
-                            true,
-                        )
-                        .await;
-                    return Err(SendTxError::Other(eyre!(
-                        "send_raw_transaction returned unexpected txid"
-                    )));
-                }
-                Err(e) => {
-                    log_error_for_tx!(
-                        self.db,
-                        try_to_send_id,
-                        format!("send_raw_transaction error for bumped RBF tx: {}", e)
-                    );
-                    let _ = self
-                        .db
-                        .update_tx_debug_sending_state(try_to_send_id, "rbf_bump_send_failed", true)
-                        .await;
-                    return Err(SendTxError::Other(eyre!(e)));
+                            format!(
+                                "send_raw_transaction returned unexpected txid {} (expected {})",
+                                other_txid, bumped_txid
+                            )
+                        );
+                        let _ = self
+                            .db
+                            .update_tx_debug_sending_state(
+                                try_to_send_id,
+                                "rbf_send_txid_mismatch",
+                                true,
+                            )
+                            .await;
+                        return Err(SendTxError::Other(eyre!(
+                            "send_raw_transaction returned unexpected txid"
+                        )));
+                    }
+                    Err(e) => {
+                        log_error_for_tx!(
+                            self.db,
+                            try_to_send_id,
+                            format!("send_raw_transaction error for bumped RBF tx: {}", e)
+                        );
+                        let _ = self
+                            .db
+                            .update_tx_debug_sending_state(
+                                try_to_send_id,
+                                "rbf_bump_send_failed",
+                                true,
+                            )
+                            .await;
+                        return Err(SendTxError::Other(eyre!(e)));
+                    }
                 }
             };
 
@@ -810,43 +829,56 @@ where
 
             let initial_txid = final_tx.compute_txid();
 
-            // 4. Broadcast the finalized transaction
-            let sent_txid = match self.rpc.send_raw_transaction(&final_tx).await {
-                Ok(sent_txid) => {
-                    if sent_txid != initial_txid {
-                        let err_msg = format!(
-                            "send_raw_transaction returned unexpected txid {sent_txid} (expected {initial_txid}) for initial RBF",
+            let sent_txid = if self
+                .maybe_submit_tx_via_slipstream(
+                    &final_tx,
+                    initial_txid,
+                    try_to_send_id,
+                    "rbf_initial_slipstream",
+                )
+                .await?
+                .is_some()
+            {
+                initial_txid
+            } else {
+                // 4. Broadcast the finalized transaction
+                match self.rpc.send_raw_transaction(&final_tx).await {
+                    Ok(sent_txid) => {
+                        if sent_txid != initial_txid {
+                            let err_msg = format!(
+                                "send_raw_transaction returned unexpected txid {sent_txid} (expected {initial_txid}) for initial RBF",
+                            );
+                            log_error_for_tx!(self.db, try_to_send_id, err_msg);
+                            let _ = self
+                                .db
+                                .update_tx_debug_sending_state(
+                                    try_to_send_id,
+                                    "rbf_initial_send_txid_mismatch",
+                                    true,
+                                )
+                                .await;
+                            return Err(SendTxError::Other(eyre!(err_msg)));
+                        }
+                        tracing::debug!(
+                            try_to_send_id,
+                            "Successfully sent initial RBF tx with txid {sent_txid}"
                         );
+                        sent_txid
+                    }
+                    Err(e) => {
+                        tracing::error!("RBF failed for: {:?}", final_tx);
+                        let err_msg = format!("send_raw_transaction error for initial RBF tx: {e}");
                         log_error_for_tx!(self.db, try_to_send_id, err_msg);
                         let _ = self
                             .db
                             .update_tx_debug_sending_state(
                                 try_to_send_id,
-                                "rbf_initial_send_txid_mismatch",
+                                "rbf_initial_send_failed",
                                 true,
                             )
                             .await;
-                        return Err(SendTxError::Other(eyre!(err_msg)));
+                        return Err(SendTxError::Other(eyre!(e)));
                     }
-                    tracing::debug!(
-                        try_to_send_id,
-                        "Successfully sent initial RBF tx with txid {sent_txid}"
-                    );
-                    sent_txid
-                }
-                Err(e) => {
-                    tracing::error!("RBF failed for: {:?}", final_tx);
-                    let err_msg = format!("send_raw_transaction error for initial RBF tx: {e}");
-                    log_error_for_tx!(self.db, try_to_send_id, err_msg);
-                    let _ = self
-                        .db
-                        .update_tx_debug_sending_state(
-                            try_to_send_id,
-                            "rbf_initial_send_failed",
-                            true,
-                        )
-                        .await;
-                    return Err(SendTxError::Other(eyre!(e)));
                 }
             };
 

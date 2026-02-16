@@ -18,7 +18,10 @@
 //! send.
 
 use super::Result;
-use crate::{SpendableInputInfo, TxSender, TxSenderDatabase, TxSenderSigner, TxSenderTxBuilder};
+use crate::{
+    log_error_for_tx, SpendableInputInfo, TxSender, TxSenderDatabase, TxSenderSigner,
+    TxSenderTxBuilder,
+};
 use bitcoin::absolute::LockTime;
 use bitcoin::transaction::Version;
 use bitcoin::{Amount, FeeRate, OutPoint, Transaction, TxOut, Weight};
@@ -392,6 +395,8 @@ where
         _tx_metadata: Option<TxMetadata>,
         fee_rate: FeeRate,
     ) -> Result<()> {
+        let base_fee_rate = fee_rate;
+
         let unconfirmed = self
             .db
             .get_unconfirmed_fee_payer_txs(None, try_to_send_id)
@@ -409,11 +414,14 @@ where
             return Ok(());
         }
 
+        let (submit_fee_rate, slipstream_cfg) =
+            self.slipstream_fee_rate_and_cfg(&tx, base_fee_rate).await;
+
         let confirmed = self.get_confirmed_fee_payer_utxos(try_to_send_id).await?;
         let total_amount: Amount = confirmed.iter().map(|u| u.get_prevout().value).sum();
 
         let package = match self
-            .create_package(tx.clone(), fee_rate, confirmed.clone())
+            .create_package(tx.clone(), submit_fee_rate, confirmed.clone())
             .await
         {
             Ok(p) => p,
@@ -422,7 +430,7 @@ where
                     try_to_send_id,
                     None,
                     &tx,
-                    fee_rate,
+                    submit_fee_rate,
                     total_amount,
                     confirmed.len(),
                 )
@@ -440,26 +448,119 @@ where
             Err(e) => return Err(e),
         };
 
-        let package_refs: Vec<&Transaction> = package.iter().collect();
-        let submit_result = self
-            .rpc
-            .submit_package(&package_refs, Some(Amount::ZERO), None)
-            .await
-            .wrap_err("Failed to submit package")?;
+        if let Some(cfg) = slipstream_cfg {
+            let client = self
+                .slipstream_client_or_mark_failed(
+                    cfg,
+                    try_to_send_id,
+                    "slipstream_submit_package_failed",
+                )
+                .await?;
+            let tx_hexes: Vec<String> = package.iter().map(Self::tx_to_hex).collect();
 
-        if submit_result.tx_results.is_empty() {
-            return Ok(());
-        }
+            match client
+                .submit_package_with_fallback(&tx_hexes, cfg.client_code.as_ref())
+                .await
+            {
+                Ok(res) => {
+                    tracing::debug!(
+                        try_to_send_id,
+                        tx_count = package.len(),
+                        "Successfully submitted CPFP package to Slipstream"
+                    );
 
-        for (_txid, result) in submit_result.tx_results {
-            if let PackageTransactionResult::Failure { error, .. } = result {
-                tracing::error!(try_to_send_id, "Error submitting package: {:?}", error);
+                    // Slipstream includes per-tx statuses in `result.tx-results` when present.
+                    // Warn when per-tx details are missing for package entries.
+                    if let Some(result) = res.result.as_ref() {
+                        if let Some(package_msg) = result.package_msg.as_deref() {
+                            tracing::debug!(
+                                try_to_send_id,
+                                package_msg,
+                                replaced_transactions = result.replaced_transactions.len(),
+                                "Slipstream submit-package returned package result"
+                            );
+                        }
+
+                        tracing::debug!(
+                            try_to_send_id,
+                            statuses = result.tx_results.len(),
+                            "Slipstream submit-package returned per-tx results"
+                        );
+                        for t in &package {
+                            let txid = t.compute_txid().to_string();
+                            if let Some(tx_result) =
+                                result.tx_results.iter().find(|res| res.txid == txid)
+                            {
+                                tracing::debug!(
+                                    try_to_send_id,
+                                    txid,
+                                    returned_txid = tx_result.txid,
+                                    vsize = tx_result.vsize,
+                                    "Slipstream submit-package tx result"
+                                );
+                            } else {
+                                tracing::warn!(
+                                    try_to_send_id,
+                                    "Slipstream submit-package response missing tx result with txid {}",
+                                    txid
+                                );
+                            }
+                        }
+                    } else {
+                        tracing::warn!(
+                            try_to_send_id,
+                            "Slipstream submit-package response missing optional result field"
+                        );
+                    }
+
+                    let _ = self
+                        .db
+                        .update_tx_debug_sending_state(
+                            try_to_send_id,
+                            "slipstream_submit_package_success",
+                            true,
+                        )
+                        .await;
+                }
+                Err(e) => {
+                    log_error_for_tx!(
+                        self.db,
+                        try_to_send_id,
+                        format!("Slipstream submit-package failed: {e:?}")
+                    );
+                    let _ = self
+                        .db
+                        .update_tx_debug_sending_state(
+                            try_to_send_id,
+                            "slipstream_submit_package_failed",
+                            true,
+                        )
+                        .await;
+                    return Err(e);
+                }
+            }
+        } else {
+            let package_refs: Vec<&Transaction> = package.iter().collect();
+            let submit_result = self
+                .rpc
+                .submit_package(&package_refs, Some(Amount::ZERO), None)
+                .await
+                .wrap_err("Failed to submit package")?;
+
+            if submit_result.tx_results.is_empty() {
                 return Ok(());
+            }
+
+            for (_txid, result) in submit_result.tx_results {
+                if let PackageTransactionResult::Failure { error, .. } = result {
+                    tracing::error!(try_to_send_id, "Error submitting package: {:?}", error);
+                    return Ok(());
+                }
             }
         }
 
         self.db
-            .update_effective_fee_rate(None, try_to_send_id, fee_rate)
+            .update_effective_fee_rate(None, try_to_send_id, base_fee_rate)
             .await
             .map_err(|e: BridgeError| SendTxError::Other(e.into()))?;
         Ok(())

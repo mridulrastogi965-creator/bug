@@ -5,6 +5,9 @@
 
 pub mod client;
 pub mod cpfp;
+pub mod maraslipstream;
+pub mod maraslipstream_client;
+pub mod maraslipstream_integration;
 pub mod nonstandard;
 pub mod rbf;
 pub mod task;
@@ -27,6 +30,8 @@ macro_rules! log_error_for_tx {
 
 pub use clementine_errors::SendTxError;
 pub use client::TxSenderClient;
+pub use maraslipstream::MaraSlipstreamConfig;
+pub use maraslipstream_client::MaraSlipstreamClient;
 
 use async_trait::async_trait;
 use bitcoin::secp256k1::schnorr;
@@ -408,6 +413,8 @@ where
     pub tx_sender_limits: TxSenderLimits,
     pub http_client: reqwest::Client,
     mempool_config: MempoolConfig,
+
+    maraslipstream_config: Option<MaraSlipstreamConfig>,
     /// Phantom data to track the TxBuilder type.
     /// B provides static methods for transaction building.
     _tx_builder: std::marker::PhantomData<B>,
@@ -440,6 +447,7 @@ where
     ///
     /// The type parameter `B` provides static methods for CPFP child transaction creation
     /// using SpendableTxIn and TxHandler from the core builder module.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         signer: S,
         rpc: clementine_extended_rpc::ExtendedBitcoinRpc,
@@ -448,6 +456,7 @@ where
         protocol_paramset: &'static ProtocolParamset,
         tx_sender_limits: TxSenderLimits,
         mempool_config: MempoolConfig,
+        maraslipstream_config: Option<MaraSlipstreamConfig>,
     ) -> Self {
         Self {
             signer,
@@ -458,6 +467,7 @@ where
             tx_sender_limits,
             http_client: reqwest::Client::new(),
             mempool_config,
+            maraslipstream_config,
             _tx_builder: std::marker::PhantomData,
         }
     }
@@ -635,13 +645,6 @@ where
             }
 
             let result = match fee_paying_type {
-                // Send nonstandard transactions to testnet4 using the mempool.space accelerator.
-                // As mempool uses out of band payment, we don't need to do cpfp or rbf.
-                _ if self.protocol_paramset.network == bitcoin::Network::Testnet4
-                    && self.is_bridge_tx_nonstandard(&tx) =>
-                {
-                    self.send_testnet4_nonstandard_tx(&tx, id).await
-                }
                 FeePayingType::CPFP => self.send_cpfp_tx(id, tx, tx_metadata, new_fee_rate).await,
                 FeePayingType::RBF => {
                     self.send_rbf_tx(id, tx, tx_metadata, new_fee_rate, rbf_signing_info)
@@ -687,6 +690,19 @@ where
         tx: Transaction,
         tx_metadata: Option<TxMetadata>,
     ) -> Result<()> {
+        if self
+            .maybe_submit_tx_via_slipstream(
+                &tx,
+                tx.compute_txid(),
+                try_to_send_id,
+                "slipstream_submit_tx",
+            )
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
+
         match self.rpc.send_raw_transaction(&tx).await {
             Ok(sent_txid) => {
                 tracing::debug!(
