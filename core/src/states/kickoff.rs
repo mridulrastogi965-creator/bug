@@ -114,8 +114,6 @@ pub struct KickoffStateMachine<T: Owner> {
     pub(crate) kickoff_height: u32,
     /// The witness for the kickoff transactions input which is a winternitz signature that commits the payout blockhash.
     pub(crate) payout_blockhash: Witness,
-    /// Indicates if the kickoff is considered to be malicious. Used so that we can determine that if another kickoff in the same round is malicious, we don't need to send challenge txs for this one.
-    pub(crate) is_malicious: bool,
     /// Marker to indicate if the state machine is in the challenged state.
     challenged: bool,
     /// Set of indices of watchtower UTXOs that have already been spent.
@@ -168,7 +166,6 @@ impl<T: Owner> KickoffStateMachine<T> {
             kickoff_height,
             deposit_data,
             payout_blockhash,
-            is_malicious: false,
             latest_blockhash: Witness::default(),
             matchers: HashMap::new(),
             dirty: true,
@@ -362,8 +359,7 @@ impl<T: Owner> KickoffStateMachine<T> {
     async fn unhandled_event(&mut self, context: &mut StateContext<T>, event: &KickoffEvent) {
         context
             .capture_error(async |_context| {
-                let event_str = format!("{event:?}");
-                Err(StateMachineError::UnhandledEvent(event_str))
+                Err(StateMachineError::UnhandledEvent(format!("{event:?}")))
                     .wrap_err(self.kickoff_meta("kickoff unhandled event"))
             })
             .await;
@@ -471,6 +467,22 @@ impl<T: Owner> KickoffStateMachine<T> {
                 // save challenge witness
                 self.watchtower_challenges
                     .insert(*watchtower_idx, tx.clone());
+                // notify owner so it can queue OperatorChallengeAck for this specific watchtower
+                context
+                    .capture_error(async |context| {
+                        {
+                            context
+                                .dispatch_duty(Duty::WatchtowerChallengeDetected {
+                                    kickoff_data: self.kickoff_data,
+                                    deposit_data: self.deposit_data.clone(),
+                                    watchtower_idx: *watchtower_idx,
+                                })
+                                .await?;
+                            Ok::<(), BridgeError>(())
+                        }
+                        .wrap_err(self.kickoff_meta("on_watchtower_challenge_detected"))
+                    })
+                    .await;
                 self.create_matcher_for_latest_blockhash_if_ready(context)
                     .await;
                 self.send_operator_asserts_if_ready(context).await;
